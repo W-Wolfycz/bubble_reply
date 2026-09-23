@@ -102,5 +102,81 @@ def prepare_text_for_planning(
     return strip_bubble_reply_xml_tags(result)
 
 
+_FENCE = "```"
+_TABLE_CHARS = frozenset("-| :")
+
+
+def is_table_separator(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and all(char in _TABLE_CHARS for char in stripped)
+
+
+def split_text_preserving_blocks(text: str) -> list[str]:
+    """按真实换行拆成可分段单元，但代码块 / Markdown 表格 / ``<think>`` 块内部不拆。
+
+    灵动分段以换行作为语义断点；代码块、表格和推理块内部的换行只是排版，断开会把
+    一整段代码或一整张表格拆成多条消息。这里把这类受保护块合并成单个单元，块内的
+    换行原样保留。
+    """
+    units: list[str] = []
+    protected: list[str] = []
+    in_fence = False
+    in_think = False
+    in_table = False
+
+    def flush() -> None:
+        if protected:
+            units.append("\n".join(protected))
+            protected.clear()
+
+    for line in text.split("\n"):
+        stripped = line.strip()
+
+        if in_fence:
+            protected.append(line)
+            if stripped.startswith(_FENCE):
+                in_fence = False
+                flush()
+            continue
+
+        if in_think:
+            protected.append(line)
+            if "</think>" in line:
+                in_think = False
+                flush()
+            continue
+
+        if stripped.startswith(_FENCE):
+            flush()
+            in_table = False
+            in_fence = True
+            protected.append(line)
+            continue
+
+        if "<think>" in line:
+            flush()
+            in_table = False
+            if "</think>" in line:
+                units.append(line)
+            else:
+                in_think = True
+                protected.append(line)
+            continue
+
+        if stripped.startswith("|") or (in_table and is_table_separator(line)):
+            in_table = True
+            protected.append(line)
+            continue
+
+        if in_table:
+            in_table = False
+            flush()
+
+        units.append(line)
+
+    flush()
+    return units
+
+
 def strip_tail_chars(text: str, chars: str) -> str:
     return text.rstrip(chars) if chars else text

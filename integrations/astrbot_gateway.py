@@ -202,6 +202,12 @@ class AstrBotGateway:
     def mark_partial_failure(self, reason: str) -> None:
         self._event.set_extra("_bubble_reply_partial_delivery", reason)
 
+    def track_temporary_local_file(self, path: str) -> None:
+        """把插件生成的临时文件交给核心在事件结束时回收。"""
+        track = getattr(self._event, "track_temporary_local_file", None)
+        if callable(track):
+            track(path)
+
     def strip_internal_bubble_reply_xml_tags(self) -> None:
         if self._result is None:
             return
@@ -238,10 +244,6 @@ class AstrBotGateway:
     @property
     def platform_id(self) -> str:
         return str(self._event.get_platform_id() or "")
-
-    @property
-    def self_id(self) -> str:
-        return str(self._event.get_self_id() or "")
 
     @property
     def is_group(self) -> bool:

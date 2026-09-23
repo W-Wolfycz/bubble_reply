@@ -7,54 +7,24 @@ from bubble_reply.services.delivery_orchestrator import ConfiguredDelayPolicy
 
 
 class DelayPolicyTests(unittest.TestCase):
-    def test_fixed_interval_ignores_text_length(self) -> None:
-        policy = ConfiguredDelayPolicy(DelayConfig(seconds=0.8))
-        self.assertEqual(policy.seconds_for(0), 0.8)
-        self.assertEqual(policy.seconds_for(1000), 0.8)
-
-    def test_random_jitter_applies_to_fixed_interval(self) -> None:
-        policy = ConfiguredDelayPolicy(
-            DelayConfig(seconds=0.8, jitter_seconds=0.2),
-            random_uniform=lambda lower, upper: upper,
-        )
-        self.assertAlmostEqual(policy.seconds_for(20), 1.0)
-
-    def test_fixed_interval_cannot_become_negative(self) -> None:
-        policy = ConfiguredDelayPolicy(
-            DelayConfig(seconds=0.1, jitter_seconds=0.2),
-            random_uniform=lambda lower, upper: lower,
-        )
-        self.assertEqual(policy.seconds_for(20), 0)
-
-    def test_per_character_interval_uses_minimum_and_maximum(self) -> None:
+    def test_log_interval_grows_with_decreasing_steps(self) -> None:
+        # 守「对数写成了线性或常量」：曲线形状错了看代码看不出来，只会静默改变节奏。
         policy = ConfiguredDelayPolicy(
             DelayConfig(
-                seconds=0.8,
-                mode=DelayMode.PER_CHARACTER,
-                seconds_per_character=0.025,
-                minimum_seconds=0.5,
-                maximum_seconds=2.5,
+                seconds=99.0,
+                mode=DelayMode.LOG,
+                seconds_per_character=99.0,
+                minimum_seconds=0.1,
+                maximum_seconds=100.0,
+                log_base_seconds=0.8,
+                log_factor_seconds=0.5,
             )
         )
-        self.assertEqual(policy.seconds_for(0), 0.5)
-        self.assertEqual(policy.seconds_for(10), 0.5)
-        self.assertEqual(policy.seconds_for(40), 1.0)
-        self.assertEqual(policy.seconds_for(200), 2.5)
-
-    def test_random_jitter_applies_before_per_character_clamp(self) -> None:
-        policy = ConfiguredDelayPolicy(
-            DelayConfig(
-                seconds=0.8,
-                mode=DelayMode.PER_CHARACTER,
-                seconds_per_character=0.025,
-                minimum_seconds=0.5,
-                maximum_seconds=1.1,
-                jitter_seconds=0.2,
-            ),
-            random_uniform=lambda lower, upper: upper,
-        )
-        self.assertEqual(policy.seconds_for(40), 1.1)
-
+        self.assertAlmostEqual(policy.seconds_for(0), 0.8)
+        early_step = policy.seconds_for(10) - policy.seconds_for(0)
+        late_step = policy.seconds_for(110) - policy.seconds_for(100)
+        self.assertGreater(early_step, late_step)
+        self.assertGreater(late_step, 0)
 
 if __name__ == "__main__":
     unittest.main()

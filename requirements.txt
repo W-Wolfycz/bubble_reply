@@ -1,2 +1,3 @@
-# No third-party dependencies.
-
+# 「本地渲染」出图需要 Typst（普通 PyPI wheel，自带编译器，不需要额外下载浏览器）。
+# 选「AstrBot 内置渲染」时不依赖它，缺失会自动回退内置渲染。
+typst>=0.15.0

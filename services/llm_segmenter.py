@@ -61,6 +61,11 @@ class LlmSegmenter:
         )
 
     async def segment(self, text: str, context: SegmentContext) -> TextCandidate:
+        if not self._config.enabled:
+            # 关闭智能分段时不做任何预处理：两条清理规则与提示词属于同一组配置，
+            # 配置页在该组关闭时会隐藏它们，隐藏的开关不能再偷偷改动正文。
+            escaped = escape_literal_newlines(text)
+            return TextCandidate(text, escaped, None, False, None, escaped)
         baseline = apply_regex_removals(text, self._before)
         # 主 LLM 原文的字面量换行转义为占位符,分段 LLM 必须原样保留;
         # 还原由 prepare_text_for_planning 统一完成。
@@ -74,8 +79,6 @@ class LlmSegmenter:
                 rejection_reason="empty_baseline",
                 layout_text=escaped,
             )
-        if not self._config.enabled:
-            return TextCandidate(text, escaped, None, False, None, escaped)
 
         try:
             provider_id = self._config.provider_id or await context.gateway.get_chat_provider_id()

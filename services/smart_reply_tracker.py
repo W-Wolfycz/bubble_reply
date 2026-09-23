@@ -61,28 +61,53 @@ class SmartReplyTracker:
         state.noise_count += 1
         self._sessions.move_to_end(session_key)
 
-    def was_interrupted(self, session_key: str, mark: RequestMark | None) -> bool:
+    def was_interrupted(
+        self,
+        session_key: str,
+        mark: RequestMark | None,
+        sequence_baseline: int | None = None,
+    ) -> bool:
+        """判断该请求之后是否出现打断。
+
+        ``sequence_baseline`` 传入「本请求自身回复之前」的序号（由
+        ``note_outgoing`` 返回），用于把本轮自己的回复排除在打断判定之外；
+        留空则使用当前序号。
+        """
         if mark is None:
             return False
         state = self._sessions.get(session_key)
         if state is None:
             return False
         self._sessions.move_to_end(session_key)
-        if state.latest_sequence > mark.sequence:
+        current = (
+            state.latest_sequence if sequence_baseline is None else sequence_baseline
+        )
+        if current > mark.sequence:
             return True
         return state.noise_count - mark.noise_count > self._noise_threshold
 
-    def note_outgoing(self, session_key: str) -> None:
+    def note_outgoing(self, session_key: str) -> int | None:
         """记录一次本会话内的插件自身回复（bot 消息），推进打断判定序号。
 
         插件直接发送的回复不会经过入站观察器（除非平台回送），这里显式推进
         序号，使后续同会话请求能识别“中间插入了 bot 自己的回复”而带上引用。
+
+        返回推进前的序号（无会话时为 None），供同一请求的引用决策排除自身。
         """
         state = self._sessions.get(session_key)
         if state is None:
-            return
+            return None
+        baseline = state.latest_sequence
         state.latest_sequence += 1
         self._sessions.move_to_end(session_key)
+        return baseline
+
+    def latest_sequence_for(self, session_key: str) -> int | None:
+        """返回会话当前序号（无会话时返回 None），供诊断日志使用。"""
+        state = self._sessions.get(session_key)
+        if state is None:
+            return None
+        return state.latest_sequence
 
     def finish(self, session_key: str, mark: RequestMark | None) -> None:
         if mark is not None and session_key in self._sessions:
@@ -90,8 +115,4 @@ class SmartReplyTracker:
 
     def clear(self) -> None:
         self._sessions.clear()
-
-    @property
-    def session_count(self) -> int:
-        return len(self._sessions)
 

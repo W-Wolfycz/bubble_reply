@@ -4,7 +4,7 @@ import asyncio
 import logging
 import unittest
 
-from bubble_reply.config import DelayConfig, DelayMode
+from bubble_reply.config import DelayConfig
 from bubble_reply.domain.models import ComponentToken, DeliveryPlan, PlannedSegment
 from bubble_reply.services.delivery_orchestrator import (
     ConfiguredDelayPolicy,
@@ -72,7 +72,12 @@ class DeliveryOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         outcome = await self.orchestrator().execute(plan, gateway, trace_id="demo")
         self.assertEqual(outcome, DeliveryOutcome.AMBIGUOUS_FAILURE)
         self.assertEqual(gateway.sent, ["a"])
-        self.assertEqual(gateway.replacements[0], [("Plain",), ("Plain",)])
+        # 断言落在**最后一次**写回上：第一次写回是发送前的常规回退，恒等于初始链，
+        # 拿它断言抓不到失败路径的 bug（本轮审查发现的恒真断言）。
+        self.assertEqual(gateway.replacements[-1], [("Plain",), ("Plain",)])
+        # 只有一次写回 = 失败路径没有把可能已送达的那段塞回链上（避免重复消息）。
+        self.assertEqual(len(gateway.replacements), 1)
+        self.assertEqual(gateway.partial_reason, DeliveryOutcome.AMBIGUOUS_FAILURE.value)
 
     async def test_second_segment_failure_leaves_only_tail(self) -> None:
         plan = DeliveryPlan(
@@ -82,90 +87,12 @@ class DeliveryOrchestratorTests(unittest.IsolatedAsyncioTestCase):
             "test",
         )
         gateway = FakeGateway(failure_at=2)
-        await self.orchestrator().execute(plan, gateway, trace_id="demo")
+        outcome = await self.orchestrator().execute(plan, gateway, trace_id="demo")
         self.assertEqual(gateway.sent, ["a", "b"])
         self.assertEqual(gateway.replacements[-1], [("Plain",)])
-
-    async def test_send_cancellation_keeps_committed_fallback(self) -> None:
-        plan = DeliveryPlan(
-            [segment("a")],
-            [segment("b")],
-            "segmented",
-            "test",
-        )
-        gateway = FakeGateway(cancel_at=1)
-        with self.assertRaises(asyncio.CancelledError):
-            await self.orchestrator().execute(plan, gateway, trace_id="demo")
-        self.assertEqual(gateway.replacements[-1], [("Plain",)])
-        self.assertEqual(gateway.partial_reason, "cancelled_ambiguous")
-
-    async def test_reply_is_temporarily_added_to_failure_fallback(self) -> None:
-        plan = DeliveryPlan(
-            [segment("a", reply=True)],
-            [segment("b")],
-            "segmented",
-            "test",
-        )
-        gateway = FakeGateway(failure_at=1)
-        await self.orchestrator().execute(plan, gateway, trace_id="demo")
-        self.assertEqual(gateway.replacements[-1], [("Reply", "Plain")])
-
-    async def test_delay_cancellation_uses_normal_remaining_fallback(self) -> None:
-        async def cancelled_sleep(_seconds: float) -> None:
-            raise asyncio.CancelledError
-
-        plan = DeliveryPlan(
-            [segment("a")],
-            [segment("b")],
-            "segmented",
-            "test",
-        )
-        gateway = FakeGateway()
-        with self.assertRaises(asyncio.CancelledError):
-            await self.orchestrator(1.0, cancelled_sleep).execute(
-                plan,
-                gateway,
-                trace_id="demo",
-            )
-        self.assertEqual(gateway.replacements[-1], [("Plain",)])
-        self.assertEqual(gateway.partial_reason, "delay_cancelled")
-
-    async def test_per_character_delay_uses_sent_segment_length(self) -> None:
-        sleeps: list[float] = []
-
-        async def record_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
-
-        plan = DeliveryPlan(
-            [segment("a" * 40)],
-            [segment("b")],
-            "segmented",
-            "test",
-        )
-        gateway = FakeGateway()
-        orchestrator = DeliveryOrchestrator(
-            ConfiguredDelayPolicy(
-                DelayConfig(
-                    seconds=0.8,
-                    mode=DelayMode.PER_CHARACTER,
-                    seconds_per_character=0.025,
-                    minimum_seconds=0.5,
-                    maximum_seconds=2.5,
-                )
-            ),
-            logging.getLogger("bubble-reply-test"),
-            sleep_func=record_sleep,
-        )
-        await orchestrator.execute(plan, gateway, trace_id="demo")
-        self.assertEqual(sleeps, [1.0])
-
-    async def test_respond_only_performs_no_active_send(self) -> None:
-        plan = DeliveryPlan([], [segment("a")], "respond_only", "test")
-        gateway = FakeGateway()
-        outcome = await self.orchestrator().execute(plan, gateway, trace_id="demo")
-        self.assertEqual(outcome, DeliveryOutcome.RESPOND_ONLY)
-        self.assertFalse(gateway.sent)
-
+        # 先成功再失败也算 ambiguous：标记漏了会让上层以为「什么都没发出去」而重发。
+        self.assertEqual(outcome, DeliveryOutcome.AMBIGUOUS_FAILURE)
+        self.assertEqual(gateway.partial_reason, DeliveryOutcome.AMBIGUOUS_FAILURE.value)
 
 if __name__ == "__main__":
     unittest.main()

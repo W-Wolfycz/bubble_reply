@@ -4,7 +4,7 @@ from collections.abc import Iterable
 
 from ..config import ComponentPolicy, MediaPolicyConfig
 from .models import ComponentToken, DeliveryPlan, PlannedSegment
-from .text_rules import strip_tail_chars
+from .text_rules import split_text_preserving_blocks, strip_tail_chars
 
 
 ACTIVE_SAFE_KINDS = frozenset({"Plain", "Reply", "At", "Image", "Face"})
@@ -28,7 +28,8 @@ def _segment_tokens(
 
     for token in tokens:
         if token.kind == "Plain":
-            parts = str(token.payload).split("\n")
+            # 代码块 / 表格 / <think> 块内部的换行不视为分段点（见 text_rules）。
+            parts = split_text_preserving_blocks(str(token.payload))
             for index, part in enumerate(parts):
                 if part.strip():
                     buffer.append(ComponentToken("Plain", part))

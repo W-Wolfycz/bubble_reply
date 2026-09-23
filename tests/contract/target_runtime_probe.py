@@ -20,10 +20,16 @@ from bubble_reply.main import BubbleReplyPlugin, DECORATE_PRIORITY
 
 
 class _Event:
-    def __init__(self, result: MessageEventResult) -> None:
+    def __init__(
+        self,
+        result: MessageEventResult,
+        message_type: MessageType = MessageType.FRIEND_MESSAGE,
+    ) -> None:
         self._result = result
+        self._message_type = message_type
         self._extra: dict[str, object] = {}
         self.sent = []
+        self.tracked_temp_files: list[str] = []
         self.unified_msg_origin = "platform_demo:FriendMessage:session_demo"
         self.session_id = "session_demo"
         self.message_obj = type("Message", (), {"message_id": "message_demo"})()
@@ -55,13 +61,20 @@ class _Event:
         return ""
 
     def get_message_type(self):
-        return MessageType.FRIEND_MESSAGE
+        return self._message_type
+
+    def get_messages(self):
+        return list(self._result.chain)
 
     def get_extra(self, key, default=None):
         return self._extra.get(key, default)
 
     def set_extra(self, key, value) -> None:
         self._extra[key] = value
+
+    def track_temporary_local_file(self, path: str) -> None:
+        if path and path not in self.tracked_temp_files:
+            self.tracked_temp_files.append(path)
 
 
 class _Context:
@@ -254,9 +267,20 @@ async def _run() -> None:
     )
     assert skipped_result.get_plain_text() == "正文"
 
+    # 最小合法 PNG（1x1）：回退渲染会校验产出文件头，假路径不再算成功。
+    _PNG_1X1 = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c4944415478da63f8cfc0000003010100f70341430000000049454e44ae426082"
+    )
+    render_dir = Path(tempfile.mkdtemp())
+    good_render_path = render_dir / "good.png"
+    good_render_path.write_bytes(_PNG_1X1)
+    corrupt_render_path = render_dir / "corrupt.jpg"
+    corrupt_render_path.write_bytes(b'{"error": "endpoint exploded"}')
+
     async def fake_text_to_image(_text, return_url=True):
         _ = return_url
-        return "fake_image.jpg"
+        return str(good_render_path)
 
     render_plugin = BubbleReplyPlugin(
         _Context(),  # type: ignore[arg-type]
@@ -276,12 +300,111 @@ async def _run() -> None:
     )
     assert len(render_result.chain) == 1
     assert isinstance(render_result.chain[0], Comp.Image)
+    # 渲染产物含聊天正文：必须登记给核心随事件回收，否则会长期留在磁盘上。
+    # 这里比对的是「链里的图片路径」，不写死成假路径——测试端装了 typst 时这条
+    # 走的是真实本地渲染，路径会不一样。
+    assert [
+        Path(path).resolve() for path in render_event.tracked_temp_files
+    ] == [Path(render_result.chain[0].path).resolve()], render_event.tracked_temp_files
+
+    async def corrupt_text_to_image(_text, return_url=True):
+        _ = return_url
+        return str(corrupt_render_path)
+
+    bad_output_plugin = BubbleReplyPlugin(
+        _Context(),  # type: ignore[arg-type]
+        {
+            "basic_settings": {
+                "split_scope": "ALL",
+                "max_length_to_disable": 1,
+                "render_fallback_to_image": True,
+            }
+        },
+    )
+    bad_output_plugin.text_to_image = corrupt_text_to_image  # type: ignore[method-assign]
+    bad_output_result = MessageEventResult([Comp.Plain("正文")])
+    bad_output_event = _Event(bad_output_result)
+    await bad_output_plugin.on_decorating_result(  # type: ignore[arg-type]
+        bad_output_event
+    )
+    # t2i 端点返回错误响应体时不能把坏图挂出去，应保持原文发送。
+    assert len(bad_output_result.chain) == 1
+    assert isinstance(bad_output_result.chain[0], Comp.Plain)
+
+    rendered_texts: list[str] = []
+
+    async def recording_text_to_image(text, return_url=True):
+        _ = return_url
+        rendered_texts.append(text)
+        return str(good_render_path)
+
+    tag_plugin = BubbleReplyPlugin(
+        _Context(),  # type: ignore[arg-type]
+        {
+            "basic_settings": {
+                "split_scope": "ALL",
+                "max_length_to_disable": 1,
+                "render_fallback_to_image": True,
+            }
+        },
+    )
+    tag_plugin.text_to_image = recording_text_to_image  # type: ignore[method-assign]
+    tag_result = MessageEventResult(
+        [Comp.Plain("<bubble-reply-emoticon>(๑•̀ㅂ•́)و</bubble-reply-emoticon>正文")]
+    )
+    tag_event = _Event(tag_result)
+    await tag_plugin.on_decorating_result(tag_event)  # type: ignore[arg-type]
+    # 清理内部标签会替换 Plain 组件：渲染必须用清理后的文本，否则标签原文进图。
+    assert rendered_texts == ["(๑•̀ㅂ•́)و正文"], rendered_texts
+    assert isinstance(tag_result.chain[0], Comp.Image)
+
+    # 本地渲染就绪时必须优先走本地引擎，且不再调用 AstrBot 内置渲染。
+    local_texts: list[str] = []
+    builtin_texts: list[str] = []
+
+    class _FakeLocalRenderer:
+        async def render(self, text: str) -> str:
+            local_texts.append(text)
+            return str(good_render_path)
+
+    local_plugin = BubbleReplyPlugin(
+        _Context(),  # type: ignore[arg-type]
+        {
+            "basic_settings": {
+                "split_scope": "ALL",
+                "max_length_to_disable": 1,
+                "render_fallback_to_image": True,
+            }
+        },
+    )
+    local_plugin._local_renderer = _FakeLocalRenderer()  # type: ignore[assignment]
+
+    async def counting_text_to_image(text, return_url=True):
+        _ = return_url
+        builtin_texts.append(text)
+        return str(good_render_path)
+
+    local_plugin.text_to_image = counting_text_to_image  # type: ignore[method-assign]
+    local_result = MessageEventResult([Comp.Plain("正文")])
+    local_event = _Event(local_result)
+    await local_plugin.on_decorating_result(  # type: ignore[arg-type]
+        local_event
+    )
+    assert local_texts == ["正文"], local_texts
+    assert builtin_texts == [], builtin_texts
+    assert isinstance(local_result.chain[0], Comp.Image)
+    assert [
+        Path(path).resolve() for path in local_event.tracked_temp_files
+    ] == [Path(local_result.chain[0].path).resolve()], local_event.tracked_temp_files
 
     await plugin.terminate()
     await stream_plugin.terminate()
     await fallback_plugin.terminate()
     await skipped_plugin.terminate()
     await render_plugin.terminate()
+    await bad_output_plugin.terminate()
+    await tag_plugin.terminate()
+    await local_plugin.terminate()
 
     smart_plugin = BubbleReplyPlugin(
         _Context(),  # type: ignore[arg-type]
@@ -310,6 +433,27 @@ async def _run() -> None:
     await smart_plugin.on_decorating_result(first_event)  # type: ignore[arg-type]
     assert isinstance(first_event.sent[0].chain[0], Comp.Reply)
     await smart_plugin.terminate()
+
+    # 噪声分支（系统消息 / notice / 戳一戳）必须单独走一遍：只有 is_noise_event() 为真
+    # 才进这条分支，而它要读事件上的 message_type、raw_message 和消息链——低频分支里
+    # 读崩就是整条回复报错，且日常很少触发（chat_memory 曾在同类分支炸过 AttributeError）。
+    noise_plugin = BubbleReplyPlugin(
+        _Context(),  # type: ignore[arg-type]
+        {
+            "basic_settings": {"split_scope": "ALL"},
+            "quote_media_settings": {"quote_mode": "智能引用"},
+            "delay_settings": {"delay_seconds": 0},
+        },
+    )
+    await noise_plugin.initialize()
+    noise_mark_event = _Event(MessageEventResult([Comp.Plain("会被噪声打断吗")]))
+    await noise_plugin.observe_incoming_message(noise_mark_event)  # type: ignore[arg-type]
+    noise_event = _Event(MessageEventResult([]), message_type=MessageType.OTHER_MESSAGE)
+    for _ in range(6):  # 噪声阈值是 5，超过才视作被打断
+        await noise_plugin.observe_incoming_message(noise_event)  # type: ignore[arg-type]
+    await noise_plugin.on_decorating_result(noise_mark_event)  # type: ignore[arg-type]
+    assert isinstance(noise_mark_event.sent[0].chain[0], Comp.Reply)
+    await noise_plugin.terminate()
 
     decorate_handlers = [
         handler

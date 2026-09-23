@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from collections.abc import Awaitable, Callable
 from enum import Enum
@@ -14,6 +15,11 @@ class DeliveryOutcome(str, Enum):
     RESPOND_ONLY = "respond_only"
     COMPLETED = "completed"
     AMBIGUOUS_FAILURE = "ambiguous_failure"
+
+
+# 「对数」间隔的硬上限（秒）：对数系数由用户配置，靠它兜住极端取值。
+# 默认参数下（底数 0.8、系数 0.25）需要约 10^16 字才会触到，实际不可达。
+LOG_DELAY_CEILING_SECONDS = 10.0
 
 
 class DeliveryGateway(Protocol):
@@ -40,14 +46,23 @@ class ConfiguredDelayPolicy:
             return seconds
         return seconds + self._random_uniform(-jitter, jitter)
 
+    def _clamp(self, seconds: float) -> float:
+        return min(
+            self._config.maximum_seconds,
+            max(self._config.minimum_seconds, seconds),
+        )
+
     def seconds_for(self, plain_text_length: int) -> float:
+        length = max(0, plain_text_length)
         if self._config.mode == DelayMode.PER_CHARACTER:
-            base = max(0, plain_text_length) * self._config.seconds_per_character
-            jittered = self._with_jitter(base)
-            return min(
-                self._config.maximum_seconds,
-                max(self._config.minimum_seconds, jittered),
+            return self._clamp(self._with_jitter(length * self._config.seconds_per_character))
+        if self._config.mode == DelayMode.LOG:
+            # 「对数」有自己的一组参数（不借用其它模式，配置页才能按模式只展示对应项）；
+            # 系数是用户可调的，留一个硬上限兜住极端配置，避免等待被拉到不可接受的长度。
+            base = self._config.log_base_seconds + self._config.log_factor_seconds * math.log(
+                length + 1
             )
+            return max(0.0, min(LOG_DELAY_CEILING_SECONDS, self._with_jitter(base)))
         return max(0.0, self._with_jitter(self._config.seconds))
 
 

@@ -40,6 +40,18 @@ class QuoteMode(str, Enum):
 class DelayMode(str, Enum):
     FIXED = "固定间隔"
     PER_CHARACTER = "按字数"
+    LOG = "对数"
+
+
+class RenderEngine(str, Enum):
+    LOCAL = "本地渲染"
+    BUILTIN = "AstrBot 内置渲染"
+
+
+class RenderFont(str, Enum):
+    KAI = "楷体（Times + 楷体）"
+    SONG = "宋体（Times + 宋体）"
+    HEI = "黑体（Times + 黑体）"
 
 
 @dataclass(frozen=True)
@@ -84,6 +96,10 @@ class DelayConfig:
     minimum_seconds: float = 0.5
     maximum_seconds: float = 2.5
     jitter_seconds: float = 0.0
+    # 「对数」用自己的底数与系数：与「固定间隔」「按字数」的参数不共用，配置页
+    # 才能按所选模式只展示对应项（condition 不支持或逻辑）。
+    log_base_seconds: float = 0.8
+    log_factor_seconds: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -104,6 +120,8 @@ class BubbleReplyConfig:
     max_length_to_disable: int
     max_segments_to_disable: int
     render_fallback_to_image: bool
+    render_engine: RenderEngine
+    render_font: RenderFont
     blacklist: BlacklistConfig
     text_rules: TextRuleConfig
     llm: LlmSegmenterConfig
@@ -285,6 +303,20 @@ def load_runtime_config(
             basic.get("render_fallback_to_image", False),
             False,
         ),
+        render_engine=_enum(  # type: ignore[arg-type]
+            RenderEngine,
+            basic.get("render_engine", RenderEngine.LOCAL.value),
+            RenderEngine.LOCAL,
+            "basic_settings.render_engine",
+            warn,
+        ),
+        render_font=_enum(  # type: ignore[arg-type]
+            RenderFont,
+            basic.get("render_font", RenderFont.KAI.value),
+            RenderFont.KAI,
+            "basic_settings.render_font",
+            warn,
+        ),
         blacklist=_blacklist(basic.get("blacklist", []), warn),
         text_rules=TextRuleConfig(
             extra_split_points=tuple(
@@ -343,6 +375,14 @@ def load_runtime_config(
             jitter_seconds=_float(
                 delay.get("random_jitter_seconds", 0.0),
                 0.0,
+            ),
+            log_base_seconds=_float(
+                delay.get("log_base_seconds", 0.8),
+                0.8,
+            ),
+            log_factor_seconds=_float(
+                delay.get("log_factor_seconds", 0.25),
+                0.25,
             ),
         ),
         logging=LoggingConfig(

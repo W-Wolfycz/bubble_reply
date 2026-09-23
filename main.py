@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import secrets
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, ResultContentType, filter
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star
+from astrbot.api.star import Context, Star, StarTools
 
-from .config import BubbleReplyConfig, QuoteMode, SplitScope, load_runtime_config
+from .config import (
+    BubbleReplyConfig,
+    QuoteMode,
+    RenderEngine,
+    SplitScope,
+    load_runtime_config,
+)
 from .domain.models import ComponentToken, PlannedSegment
 from .domain.planner import apply_segment_limit, plan_delivery
 from .domain.text_rules import prepare_text_for_planning
@@ -19,7 +28,17 @@ from .services.delivery_orchestrator import (
     DeliveryOrchestrator,
 )
 from .services.llm_segmenter import LlmSegmenter, SegmentContext
+from .services.plugin_identity import read_plugin_identity
+from .services.local_renderer import (
+    LOCAL_RENDER_TIMEOUT_SECONDS,
+    LocalImageRenderer,
+)
+from .services.render_output import RENDER_TIMEOUT_SECONDS, is_usable_image_file
 from .services.smart_reply_tracker import RequestMark, SmartReplyTracker
+
+_PLUGIN_DIR = Path(__file__).resolve().parent
+_T2I_TEMPLATE_PATH = _PLUGIN_DIR / "t2i" / "template.typ"
+_T2I_OUTPUT_DIR = Path(tempfile.gettempdir()) / "bubble_reply_t2i"
 
 
 DECORATE_PRIORITY = -100_000
@@ -64,7 +83,12 @@ class BubbleReplyPlugin(Star):
         self._runtime: BubbleReplyConfig
         self._segmenter: LlmSegmenter
         self._orchestrator: DeliveryOrchestrator
+        self._local_renderer: LocalImageRenderer | None = None
         self._rebuild_services()
+
+    def _font_cache_dir(self) -> Path:
+        """字体是运行期资源，下载到 plugin_data（StarTools 指定名字），不进插件仓库。"""
+        return Path(StarTools.get_data_dir("bubble_reply")) / "fonts"
 
     def _config_warning(self, field_name: str) -> None:
         logger.warning("[BubbleReply] config_warning field=%s", field_name)
@@ -81,6 +105,20 @@ class BubbleReplyPlugin(Star):
             ConfiguredDelayPolicy(self._runtime.delay),
             logger,
         )
+        plugin_name, plugin_version = read_plugin_identity(_PLUGIN_DIR)
+        self._local_renderer = (
+            LocalImageRenderer(
+                template_path=_T2I_TEMPLATE_PATH,
+                cache_dir=self._font_cache_dir(),
+                output_dir=_T2I_OUTPUT_DIR,
+                font=self._runtime.render_font,
+                plugin_name=plugin_name,
+                plugin_version=plugin_version,
+            )
+            if self._runtime.render_fallback_to_image
+            and self._runtime.render_engine is RenderEngine.LOCAL
+            else None
+        )
 
     async def initialize(self) -> None:
         self._rebuild_services()
@@ -92,6 +130,8 @@ class BubbleReplyPlugin(Star):
         _SMART_QUOTE_OBSERVER_ENABLED = False
         _SMART_QUOTE_GROUP_BLACKLIST = frozenset()
         _SMART_QUOTE_FRIEND_BLACKLIST = frozenset()
+        # Typst 渲染没有常驻资源要释放，丢掉引用即可。
+        self._local_renderer = None
         self._tracker.clear()
 
     def _is_blacklisted(self, gateway: AstrBotGateway) -> bool:
@@ -142,9 +182,17 @@ class BubbleReplyPlugin(Star):
         if gateway.is_noise_event():
             # 系统消息、notice/request、戳一戳不推进打断序号，只累积噪声计数。
             self._tracker.note_noise(gateway.umo)
+            self._debug("%s observe=noise umo=%s", self._log_prefix(gateway), gateway.umo)
             return
         mark = self._tracker.begin(gateway.umo, gateway.message_id)
         gateway.set_extra(REQUEST_MARK_KEY, mark)
+        self._debug(
+            "%s observe=begin umo=%s seq=%s msg=%s",
+            self._log_prefix(gateway),
+            gateway.umo,
+            mark.sequence,
+            gateway.message_id,
+        )
 
     @filter.on_llm_request()
     async def on_llm_request(
@@ -177,6 +225,7 @@ class BubbleReplyPlugin(Star):
         self,
         gateway: AstrBotGateway,
         mark: RequestMark | None,
+        sequence_baseline: int | None = None,
     ) -> bool:
         policy = self._runtime.quote
         if policy.mode == QuoteMode.NONE:
@@ -185,7 +234,21 @@ class BubbleReplyPlugin(Star):
             return True
         if gateway.platform_name.lower() == "dingtalk":
             return False
-        return self._tracker.was_interrupted(gateway.umo, mark)
+        interrupted = self._tracker.was_interrupted(
+            gateway.umo,
+            mark,
+            sequence_baseline,
+        )
+        self._debug(
+            "%s quote=smart interrupted=%s mark_seq=%s baseline=%s latest=%s umo=%s",
+            self._log_prefix(gateway),
+            interrupted,
+            getattr(mark, "sequence", None),
+            sequence_baseline,
+            self._tracker.latest_sequence_for(gateway.umo),
+            gateway.umo,
+        )
+        return interrupted
 
     def _content_log(self, original: str, final_text: str) -> None:
         if not self._runtime.logging.log_original_text:
@@ -193,6 +256,68 @@ class BubbleReplyPlugin(Star):
         # Never combine message content with an account-bearing log prefix.
         self._debug("[BubbleReply] 原文本: %s", original)
         self._debug("[BubbleReply] 分段后: %s", final_text)
+
+    async def _render_with_local_engine(self, text: str, log_prefix: str) -> str | None:
+        renderer = self._local_renderer
+        if renderer is None:
+            return None
+        try:
+            path = await asyncio.wait_for(
+                renderer.render(text),
+                timeout=LOCAL_RENDER_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "%s t2i_fallback engine=local failed error_type=%s",
+                log_prefix,
+                type(exc).__name__,
+            )
+            return None
+        if not is_usable_image_file(str(path or "")):
+            logger.warning("%s t2i_fallback engine=local unusable_output", log_prefix)
+            return None
+        return str(path)
+
+    async def _render_with_builtin_engine(
+        self, text: str, log_prefix: str
+    ) -> str | None:
+        try:
+            path = await asyncio.wait_for(
+                self.text_to_image(text, return_url=False),
+                timeout=RENDER_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "%s t2i_fallback engine=builtin failed error_type=%s",
+                log_prefix,
+                type(exc).__name__,
+            )
+            return None
+        # AstrBot 的 return_url=False 路径不校验 HTTP 状态码，错误响应体会被当成
+        # 图片文件返回；这里必须自己确认产出可解码，否则宁可回退原文也不要发坏图。
+        if not is_usable_image_file(str(path or "")):
+            logger.warning(
+                "%s t2i_fallback engine=builtin unusable_output path_present=%s",
+                log_prefix,
+                bool(path),
+            )
+            return None
+        return str(path)
+
+    async def _render_text_to_image(self, text: str, log_prefix: str) -> str | None:
+        """本地渲染优先，失败再退回 AstrBot 内置渲染；都失败返回 None。"""
+        path = await self._render_with_local_engine(text, log_prefix)
+        if path is not None:
+            logger.info("%s t2i_fallback engine=local text_len=%s", log_prefix, len(text))
+            return path
+        path = await self._render_with_builtin_engine(text, log_prefix)
+        if path is not None:
+            logger.info(
+                "%s t2i_fallback engine=builtin text_len=%s",
+                log_prefix,
+                len(text),
+            )
+        return path
 
     async def _render_fallback_to_image(
         self,
@@ -203,29 +328,22 @@ class BubbleReplyPlugin(Star):
     ) -> bool:
         """最终回退时把纯文本渲染成图,结果链替换为 [Reply?, Image]。
 
-        渲染失败或产出为空时返回 False,调用方保持原样发送。
+        渲染抛错、超时或产出不是可解码图片时返回 False,调用方保持原样发送。
         """
         text = "\n".join(part for part in plain_parts if part)
         if not text.strip():
             return False
-        try:
-            path = await self.text_to_image(text, return_url=False)
-        except Exception as exc:
-            logger.warning(
-                "%s t2i_fallback failed error_type=%s",
-                log_prefix,
-                type(exc).__name__,
-            )
-            return False
-        if not path:
+        path = await self._render_text_to_image(text, log_prefix)
+        if path is None:
             return False
         components: list[ComponentToken] = []
         if reply_component is not None:
             components.append(gateway.to_token(reply_component))
-        components.append(gateway.to_token(Comp.Image(file=str(path))))
+        components.append(gateway.to_token(Comp.Image.fromFileSystem(str(path))))
         segment = PlannedSegment.from_components(components)
         gateway.replace_result_segments([segment])
-        logger.info("%s t2i_fallback rendered text_len=%s", log_prefix, len(text))
+        # 渲染产物含聊天正文：登记后由核心在事件结束时回收，不长期留在磁盘上。
+        gateway.track_temporary_local_file(str(path))
         return True
 
     @filter.on_decorating_result(priority=DECORATE_PRIORITY)
@@ -236,18 +354,33 @@ class BubbleReplyPlugin(Star):
             return
 
         mark = gateway.get_extra(REQUEST_MARK_KEY)
+        log_prefix = self._log_prefix(gateway)
+        # 本轮回复即将发出：在任何 await 之前先推进一次 bot 回复序号，让同会话
+        # 后续请求能识别「中间插入了 bot 自己的回复」。on_decorating_result 不
+        # 经会话锁串行化，越早推进越不容易与其他请求的引用决策交错；返回值是
+        # 推进前的序号，供本轮自身决策排除自己（否则会自引用）。
+        sequence_baseline = self._tracker.note_outgoing(gateway.umo)
+        self._debug(
+            "%s note_outgoing umo=%s baseline=%s latest=%s",
+            log_prefix,
+            gateway.umo,
+            sequence_baseline,
+            self._tracker.latest_sequence_for(gateway.umo),
+        )
         skip_reason = self._skip_reason(gateway, snapshot)
         if skip_reason is not None:
-            log_prefix = self._log_prefix(gateway)
             self._debug(
                 "%s skip reason=%s",
                 log_prefix,
                 skip_reason,
             )
-            # 跳过分段时回复仍会发出：记录一次 bot 回复，让同会话后续请求能识别打断。
-            self._tracker.note_outgoing(gateway.umo)
             # 即使本轮跳过分段，也统一清理插件私有 XML 标签。
             gateway.strip_internal_bubble_reply_xml_tags()
+            # strip 会把 Plain 组件换成新对象，此前取到的 snapshot 仍是清理前的旧组件；
+            # 不重读的话回退渲染图里会残留内部标签原文。
+            stripped_snapshot = gateway.read_result()
+            if stripped_snapshot is not None:
+                snapshot = stripped_snapshot
             if skip_reason == "length_limit" and self._runtime.render_fallback_to_image:
                 plain_parts = [
                     str(component.text)
@@ -278,7 +411,6 @@ class BubbleReplyPlugin(Star):
             return
 
         trace_id = secrets.token_hex(4)
-        log_prefix = self._log_prefix(gateway)
         tokens: list[ComponentToken] = []
         baseline_tokens: list[ComponentToken] = []
         try:
@@ -321,9 +453,11 @@ class BubbleReplyPlugin(Star):
                 baseline_tokens.append(ComponentToken("Plain", baseline_prepared))
                 tokens.append(ComponentToken("Plain", prepared))
 
-            should_reply = self._should_add_quote(gateway, mark)
-            # 本轮回复即将发出：记录一次 bot 回复，使同会话后续请求能识别打断。
-            self._tracker.note_outgoing(gateway.umo)
+            should_reply = self._should_add_quote(
+                gateway,
+                mark,
+                sequence_baseline,
+            )
             reply_token = gateway.make_reply_token() if should_reply else None
             baseline_plan = plan_delivery(
                 baseline_tokens,
