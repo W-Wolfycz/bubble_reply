@@ -11,12 +11,85 @@ from typing import Any
 WarnCallback = Callable[[str], None]
 
 DEFAULT_LLM_SPLIT_PROMPT = (
-    "请将下面的文本整理成自然的即时聊天分段。每段表达一个完整意群，通常保留 1–2 句；"
+    "请将下面的文本整理成自然的即时聊天分段。每段表达一个完整意群，通常保留 1-2 句；"
     "短回复保持单段，长回复优先在话题切换、语义转折、动作与台词边界处分段。"
     "避免把称谓、否定结构、数字、URL、代码、JSON 或紧密关联的上下文拆开。"
-    "每段建议约 20–80 个中文字符，但自然性与语义完整性优先，不要为了长度机械切割。\n\n"
+    "分段目标：{segment_requirement}；"
+    "自然性与语义完整性优先，不要为了凑数或凑长度机械切割。\n\n"
     "待分段文本：\n{text}"
 )
+
+
+@dataclass(frozen=True)
+class SegmentRange:
+    """期望段数区间（闭区间）。None 表示该侧不限制。"""
+
+    minimum: int | None
+    maximum: int | None
+
+    def contains(self, count: int) -> bool:
+        if self.minimum is not None and count < self.minimum:
+            return False
+        if self.maximum is not None and count > self.maximum:
+            return False
+        return True
+
+    def describe(self) -> str:
+        """提示词里的段数要求，与判定用同一组值：区间 / 只限上限 / 只限下限 / 固定段数。"""
+        if self.minimum is None and self.maximum is None:
+            return "段数不限"
+        if self.minimum is None:
+            return f"全文最多 {self.maximum} 段"
+        if self.maximum is None:
+            return f"全文至少 {self.minimum} 段"
+        if self.minimum == self.maximum:
+            return f"全文分为 {self.minimum} 段"
+        return f"全文分为 {self.minimum} 到 {self.maximum} 段"
+
+
+UNBOUNDED_SEGMENTS = SegmentRange(None, None)
+
+
+def parse_segment_range(raw: object) -> tuple[SegmentRange, bool]:
+    """
+    解析 ``x:y`` 形式的段数区间，返回 (区间, 是否需要告警)。
+
+    只写一边合法：``2:`` 表示至少 2 段，``:5`` 表示至多 5 段，留空表示不限。写反（下限大于上限）、
+    负数、非数字都退回「不限」并要求告警——静默取一半会让用户以为配置生效了。
+    """
+    if raw is None:
+        return UNBOUNDED_SEGMENTS, False
+    text = str(raw).strip()
+    if not text:
+        return UNBOUNDED_SEGMENTS, False
+    if ":" not in text:
+        number = _to_int(text)
+        if number is None or number < 0:
+            return UNBOUNDED_SEGMENTS, True
+        # "0" = 至少 0 段，语义上等于不限；显式归一到 None，避免下游看到 minimum=0 后
+        # 误判成「必须 0 段才算达标」。
+        return SegmentRange(number if number > 0 else None, None), False
+    if text.count(":") > 1:
+        return UNBOUNDED_SEGMENTS, True
+    left, right = text.split(":")
+    minimum = _to_int(left) if left.strip() else None
+    maximum = _to_int(right) if right.strip() else None
+    if (left.strip() and minimum is None) or (right.strip() and maximum is None):
+        return UNBOUNDED_SEGMENTS, True
+    if minimum is not None and minimum < 0:
+        return UNBOUNDED_SEGMENTS, True
+    if maximum is not None and maximum < 0:
+        return UNBOUNDED_SEGMENTS, True
+    if minimum is not None and maximum is not None and minimum > maximum:
+        return UNBOUNDED_SEGMENTS, True
+    return SegmentRange(minimum or None, maximum or None), False
+
+
+def _to_int(value: str) -> int | None:
+    try:
+        return int(value.strip())
+    except (TypeError, ValueError):
+        return None
 
 
 class SplitScope(str, Enum):
@@ -48,6 +121,20 @@ class RenderEngine(str, Enum):
     BUILTIN = "AstrBot 内置渲染"
 
 
+class SplitMode(str, Enum):
+    """分段方式：规则分段按分段符切，LLM 分段额外调用模型。"""
+
+    RULE = "规则分段"
+    LLM = "LLM 分段"
+
+
+class LongReplyAction(str, Enum):
+    """长回复（或分完仍超限）的处理方式。"""
+
+    IMAGE = "转成图片"
+    PLAIN = "原样发送"
+
+
 class RenderFont(str, Enum):
     KAI = "楷体（Times + 楷体）"
     SONG = "宋体（Times + 宋体）"
@@ -61,16 +148,31 @@ class TextRuleConfig:
     strip_segment_whitespace: bool
     strip_segment_tail_chars: str
     emoticon_protection: bool
+    # 分段前清洗与分段后清理是整条流水线的公共步骤，两种分段方式都要走。
+    pre_split_regex: tuple[str, ...] = ()
+    post_split_regex: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class LlmSegmenterConfig:
-    enabled: bool
     provider_id: str
     runtime_rule: str
-    remove_before_split_regex: tuple[str, ...]
-    sanitize_llm_output_regex: tuple[str, ...]
     allow_text_changes: bool = False
+    # 与判定共用同一组值，注入提示词时不会与判定线脱钩。
+    segment_range: SegmentRange = UNBOUNDED_SEGMENTS
+    segment_max_length: int = 0
+    # 勾选时主模型分得达标就直接采用，仅在不达标时才调用分段模型。
+    skip_when_native_ok: bool = True
+
+    @property
+    def segment_requirement(self) -> str:
+        """段数区间与单段上限拼成一句话注入提示词：判定与提示词因此同源。"""
+        length = (
+            f"每段不超过 {self.segment_max_length} 字"
+            if self.segment_max_length > 0
+            else "单段长度不限"
+        )
+        return f"{self.segment_range.describe()}，{length}"
 
 
 @dataclass(frozen=True)
@@ -117,9 +219,9 @@ class BlacklistConfig:
 @dataclass(frozen=True)
 class BubbleReplyConfig:
     scope: SplitScope
-    max_length_to_disable: int
-    max_segments_to_disable: int
-    render_fallback_to_image: bool
+    long_reply_threshold: int
+    long_reply_action: LongReplyAction
+    split_mode: SplitMode
     render_engine: RenderEngine
     render_font: RenderFont
     blacklist: BlacklistConfig
@@ -129,6 +231,13 @@ class BubbleReplyConfig:
     quote: QuotePolicyConfig
     delay: DelayConfig
     logging: LoggingConfig
+
+
+def _segment_range(value: Any, warn: WarnCallback) -> SegmentRange:
+    parsed, invalid = parse_segment_range(value)
+    if invalid:
+        warn("split_settings.expected_segment_range")
+    return parsed
 
 
 def _section(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:
@@ -231,8 +340,9 @@ def load_runtime_config(
     warn = warn or (lambda _field: None)
 
     basic = _section(raw, "basic_settings")
+    pre_split = _section(raw, "split_pre_settings")
     split = _section(raw, "split_settings")
-    llm = _section(raw, "llm_split_settings")
+    post_split = _section(raw, "split_post_settings")
     quote_media = _section(raw, "quote_media_settings")
     delay = _section(raw, "delay_settings")
 
@@ -275,33 +385,56 @@ def load_runtime_config(
     if maximum_delay_seconds < minimum_delay_seconds:
         warn("delay_settings.maximum_delay_seconds")
         maximum_delay_seconds = minimum_delay_seconds
-    tail_chars = split.get("strip_segment_tail_chars", "")
+    tail_chars = post_split.get("strip_segment_tail_chars", "")
     if isinstance(tail_chars, (list, tuple, set, frozenset)):
         tail_chars = "".join(str(item) for item in tail_chars)
     elif not isinstance(tail_chars, str):
         tail_chars = str(tail_chars or "")
 
     runtime_rule = str(
-        llm.get("llm_split_prompt", DEFAULT_LLM_SPLIT_PROMPT)
+        split.get("llm_split_prompt", DEFAULT_LLM_SPLIT_PROMPT)
         or DEFAULT_LLM_SPLIT_PROMPT
     ).strip()
-    if "{text}" not in runtime_rule:
-        warn("llm_split_settings.llm_split_prompt")
+    # 缺 {text} 就没有正文可分段；缺 {segment_requirement} 则模型看不到段数与单段上限，
+    # 而判定照旧按配置判——两者都只表现为「永远不达标」，必须在日志里留痕。
+    missing_markers = [
+        marker
+        for marker in ("{text}", "{segment_requirement}")
+        if marker not in runtime_rule
+    ]
+    if missing_markers:
+        warn("split_settings.llm_split_prompt")
+    if "{text}" in missing_markers:
         runtime_rule = f"{runtime_rule}\n\n{{text}}"
+
+    expected_segment_range = _segment_range(
+        split.get("expected_segment_range", "1:5"),
+        warn,
+    )
+    expected_segment_length = _int(
+        split.get("expected_segment_length", 80),
+        80,
+    )
 
     return BubbleReplyConfig(
         scope=scope,  # type: ignore[arg-type]
-        max_length_to_disable=_int(
-            basic.get("max_length_to_disable", 0),
+        long_reply_threshold=_int(
+            basic.get("long_reply_threshold", 0),
             0,
         ),
-        max_segments_to_disable=_int(
-            basic.get("max_segments_to_disable", 0),
-            0,
+        long_reply_action=_enum(  # type: ignore[arg-type]
+            LongReplyAction,
+            basic.get("long_reply_action", LongReplyAction.IMAGE.value),
+            LongReplyAction.IMAGE,
+            "basic_settings.long_reply_action",
+            warn,
         ),
-        render_fallback_to_image=_bool(
-            basic.get("render_fallback_to_image", False),
-            False,
+        split_mode=_enum(  # type: ignore[arg-type]
+            SplitMode,
+            split.get("split_mode", SplitMode.RULE.value),
+            SplitMode.RULE,
+            "split_settings.split_mode",
+            warn,
         ),
         render_engine=_enum(  # type: ignore[arg-type]
             RenderEngine,
@@ -325,36 +458,41 @@ def load_runtime_config(
                 if point
             ),
             interpret_literal_newlines=_bool(
-                split.get("interpret_literal_newlines", False),
+                pre_split.get("interpret_literal_newlines", False),
                 False,
             ),
             strip_segment_whitespace=_bool(
-                split.get("strip_segment_whitespace", True),
+                post_split.get("strip_segment_whitespace", True),
                 True,
             ),
             strip_segment_tail_chars=tail_chars,
             emoticon_protection=_bool(
-                split.get("emoticon_protection", True),
+                pre_split.get("emoticon_protection", True),
                 True,
+            ),
+            pre_split_regex=_validated_patterns(
+                pre_split.get("remove_before_split_regex", []),
+                "split_pre_settings.remove_before_split_regex",
+                warn,
+            ),
+            post_split_regex=_validated_patterns(
+                post_split.get("sanitize_llm_output_regex", []),
+                "split_post_settings.sanitize_llm_output_regex",
+                warn,
             ),
         ),
         llm=LlmSegmenterConfig(
-            enabled=_bool(llm.get("enable_llm_split", False), False),
-            provider_id=str(llm.get("llm_split_provider", "") or "").strip(),
+            provider_id=str(split.get("llm_split_provider", "") or "").strip(),
             runtime_rule=runtime_rule,
-            remove_before_split_regex=_validated_patterns(
-                llm.get("remove_before_split_regex", []),
-                "llm_split_settings.remove_before_split_regex",
-                warn,
-            ),
-            sanitize_llm_output_regex=_validated_patterns(
-                llm.get("sanitize_llm_output_regex", []),
-                "llm_split_settings.sanitize_llm_output_regex",
-                warn,
-            ),
             allow_text_changes=_bool(
-                llm.get("allow_llm_text_changes", False),
+                split.get("allow_llm_text_changes", False),
                 False,
+            ),
+            segment_range=expected_segment_range,
+            segment_max_length=expected_segment_length,
+            skip_when_native_ok=_bool(
+                split.get("skip_llm_when_native_ok", True),
+                True,
             ),
         ),
         media=MediaPolicyConfig(

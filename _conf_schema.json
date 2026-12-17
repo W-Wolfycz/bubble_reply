@@ -14,7 +14,7 @@
   "basic_settings": {
     "description": "基础设置",
     "type": "object",
-    "hint": "处理范围、长度与段数上限、超限回退、会话黑名单。",
+    "hint": "决定哪些回复进入分段流程，以及超长时怎么处理。",
     "items": {
       "split_scope": {
         "description": "处理范围",
@@ -30,41 +30,39 @@
         "default": "LLM_ONLY",
         "hint": "「只处理模型回复」：仅对主 LLM 生成的内容分段。「处理所有回复」：其他插件产生的普通回复也分段。流式回复始终不分段。"
       },
-      "max_length_to_disable": {
-        "description": "分段字符上限",
+      "long_reply_threshold": {
+        "description": "字符上限（字）",
         "type": "int",
         "default": 0,
-        "hint": "回复纯文本超过该字符数时整条跳过分段（优先于其它设置）。0 表示不限制。"
+        "hint": "回复纯文本超过这个字数就不进入分段流程，按「超限处理方式」处理。0 表示不限制。"
       },
-      "max_segments_to_disable": {
-        "description": "气泡段数上限",
-        "type": "int",
-        "default": 0,
-        "hint": "分段结果超过该段数时，先回退到主 LLM 原有分段；原有分段也超限则整条发送。0 表示不限制。"
-      },
-      "render_fallback_to_image": {
-        "description": "回退渲染成图",
-        "type": "bool",
-        "default": false,
-        "hint": "上面两项触发最终回退时，把纯文本渲染成一张图片发送。含图片、表情、At 等组件的回复保持原样；渲染抛错、超时或产出不是可解码图片时自动回退原文。"
+      "long_reply_action": {
+        "description": "超限处理方式",
+        "type": "string",
+        "options": [
+          "转成图片",
+          "原样发送"
+        ],
+        "default": "转成图片",
+        "hint": "仅「字符上限」触发时有意义。转成图片：整条渲染成一张图发送（含图片、表情、At 的回复无法转图，会原样发送）。原样发送：不拆气泡也不出图。"
       },
       "render_engine": {
         "description": "出图方式",
-        "condition": {
-          "render_fallback_to_image": true
-        },
         "type": "string",
         "options": [
           "本地渲染",
           "AstrBot 内置渲染"
         ],
         "default": "本地渲染",
-        "hint": "「本地渲染」用插件自带的 Typst 模板与中文字体在本地出图，不依赖任何在线渲染服务，也不需要浏览器；排版只为「清楚」服务：每行字数少、字号偏大，长文本也按内容自动长图。渲染出错时该次自动改用「AstrBot 内置渲染」。「AstrBot 内置渲染」沿用 AstrBot 的文转图配置，需在 AstrBot 侧配置可用的渲染模板。"
+        "hint": "「本地渲染」用插件自带的 Typst 模板与中文字体在本地出图，不依赖任何在线渲染服务，也不需要浏览器；排版只为「清楚」服务：每行字数少、字号偏大，长文本也按内容自动长图。渲染出错时该次自动改用「AstrBot 内置渲染」。「AstrBot 内置渲染」沿用 AstrBot 的文转图配置，需在 AstrBot 侧配置可用的渲染模板。",
+        "condition": {
+          "long_reply_action": "转成图片"
+        }
       },
       "render_font": {
         "description": "出图字体",
         "condition": {
-          "render_fallback_to_image": true
+          "long_reply_action": "转成图片"
         },
         "type": "string",
         "options": [
@@ -83,34 +81,25 @@
       }
     }
   },
-  "split_settings": {
-    "description": "分段规则",
+  "split_pre_settings": {
+    "description": "分段前",
     "type": "object",
-    "hint": "在哪些位置断开成新气泡，以及每段边界的清理方式。",
+    "hint": "进入分段之前对原文做的处理，规则分段与 LLM 分段都生效。",
     "items": {
-      "extra_split_points": {
-        "description": "额外分段标记",
+      "remove_before_split_regex": {
+        "description": "分段前正则清洗",
         "type": "list",
         "default": [],
-        "hint": "每行一个标记。回复中出现该标记就在此分段，标记本身不会发送。"
+        "items": {
+          "type": "string"
+        },
+        "hint": "按 Python 正则逐条从正文里删除匹配内容，用于清掉不需要进入分段的内容（如内部标记）。"
       },
       "interpret_literal_newlines": {
         "description": "识别转义换行",
         "type": "bool",
         "default": false,
         "hint": "把正文里字面的 \\n、\\r（反斜杠 + 字母，不是真正的换行）当作换行处理。"
-      },
-      "strip_segment_whitespace": {
-        "description": "清理首尾空格",
-        "type": "bool",
-        "default": true,
-        "hint": "去掉每段开头和末尾的空格与换行；清理后为空的段不会发送。"
-      },
-      "strip_segment_tail_chars": {
-        "description": "移除段尾字符",
-        "type": "string",
-        "default": "",
-        "hint": "移除每段末尾连续出现的这些字符，例如填写 。！？ 可去掉段尾标点。留空不处理。"
       },
       "emoticon_protection": {
         "description": "颜文字保护",
@@ -120,21 +109,37 @@
       }
     }
   },
-  "llm_split_settings": {
-    "description": "智能分段",
+  "split_settings": {
+    "description": "分段时",
     "type": "object",
-    "hint": "额外调用一个模型挑选更自然的分段位置；调用失败会自动回退到普通分段。",
+    "hint": "分段方式二选一：规则分段按分段符切，LLM 分段额外调用一个模型挑选分段位置。",
     "items": {
-      "enable_llm_split": {
-        "description": "启用智能分段",
-        "type": "bool",
-        "default": false,
-        "hint": "分段更自然，但每条回复会多一次模型调用，增加等待时间与费用。"
+      "split_mode": {
+        "description": "分段方式",
+        "type": "string",
+        "options": [
+          "规则分段",
+          "LLM 分段"
+        ],
+        "default": "规则分段",
+        "hint": "规则分段：按换行与「分段符」切分，不调用模型。LLM 分段：额外调用一个模型，按期望段数与单段上限重新分段。"
+      },
+      "extra_split_points": {
+        "description": "分段符",
+        "type": "list",
+        "default": [],
+        "items": {
+          "type": "string"
+        },
+        "condition": {
+          "split_mode": "规则分段"
+        },
+        "hint": "换行始终是分段点；这里配置的字符串会在换行之外额外作为分段点。"
       },
       "llm_split_provider": {
         "description": "分段模型",
         "condition": {
-          "enable_llm_split": true
+          "split_mode": "LLM 分段"
         },
         "type": "string",
         "default": "",
@@ -144,45 +149,76 @@
       "llm_split_prompt": {
         "description": "分段提示词",
         "condition": {
-          "enable_llm_split": true
+          "split_mode": "LLM 分段"
         },
         "type": "text",
-        "default": "请将下面的文本整理成自然的即时聊天分段。每段表达一个完整意群，通常保留 1–2 句；短回复保持单段，长回复优先在话题切换、语义转折、动作与台词边界处分段。避免把称谓、否定结构、数字、URL、代码、JSON 或紧密关联的上下文拆开。每段建议约 20–80 个中文字符，但自然性与语义完整性优先，不要为了长度机械切割。\n\n待分段文本：\n{text}",
-        "hint": "用 {text} 表示待分段的原文，插件在调用模型前会替换这个占位符。"
+        "default": "请将下面的文本整理成自然的即时聊天分段。每段表达一个完整意群，通常保留 1-2 句；短回复保持单段，长回复优先在话题切换、语义转折、动作与台词边界处分段。避免把称谓、否定结构、数字、URL、代码、JSON 或紧密关联的上下文拆开。\n分段目标：{segment_requirement}；自然性与语义完整性优先，不要为了凑数或凑长度机械切割。\n\n待分段文本：\n{text}",
+        "hint": "用 {text} 表示待分段的原文；用 {segment_requirement} 引用下面两项（段数区间与单段字符上限）合成的一句话，模型产出与判定线因此不会对不上。"
+      },
+      "skip_llm_when_native_ok": {
+        "description": "主模型分得达标就不再分段",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "split_mode": "LLM 分段"
+        },
+        "hint": "勾选时：主模型自己分出的段若落在「期望段数区间」内、且没有单段超过「单段字符上限」，就直接采用、不调用分段模型。取消勾选则每次都调用。"
+      },
+      "expected_segment_range": {
+        "description": "期望段数区间",
+        "type": "string",
+        "default": "1:5",
+        "condition": {
+          "split_mode": "LLM 分段"
+        },
+        "hint": "形如 2:5，闭区间。可只写一边：2: 表示至少 2 段，:5 表示至多 5 段；留空表示不限。既是达标判定线，也会传给分段提示词。"
+      },
+      "expected_segment_length": {
+        "description": "单段字符上限",
+        "type": "int",
+        "default": 80,
+        "condition": {
+          "split_mode": "LLM 分段"
+        },
+        "hint": "任意一段超过这个字数就算没达标、需要重新分；同时作为上限传给分段提示词。0 表示不限制。"
       },
       "allow_llm_text_changes": {
         "description": "允许分段模型修改正文",
         "condition": {
-          "enable_llm_split": true
+          "split_mode": "LLM 分段"
         },
         "type": "bool",
         "default": false,
         "obvious_hint": true,
         "hint": "开启后允许分段模型调整文字、空格和标点；发送内容可能与 AstrBot 保存的原始回复不同。"
-      },
-      "remove_before_split_regex": {
-        "description": "分段前清理（正则）",
-        "condition": {
-          "enable_llm_split": true
-        },
-        "condition": {
-          "enable_llm_split": true
-        },
-        "type": "list",
-        "default": [],
-        "hint": "每行一条 Python 正则表达式，在分段前从正文中删除匹配到的内容。"
-      },
+      }
+    }
+  },
+  "split_post_settings": {
+    "description": "分段后",
+    "type": "object",
+    "hint": "分段结果定稿前对每一段做的清理，两种分段方式都生效。",
+    "items": {
       "sanitize_llm_output_regex": {
-        "description": "分段后清理（正则）",
-        "condition": {
-          "enable_llm_split": true
-        },
-        "condition": {
-          "enable_llm_split": true
-        },
+        "description": "分段后正则清理",
         "type": "list",
         "default": [],
-        "hint": "每行一条 Python 正则表达式，用于去掉分段模型可能附加的包装文字。一般留空。"
+        "items": {
+          "type": "string"
+        },
+        "hint": "按 Python 正则逐条从每一段里删除匹配内容。"
+      },
+      "strip_segment_tail_chars": {
+        "description": "段末标点清洗",
+        "type": "string",
+        "default": "",
+        "hint": "从每段末尾删掉这里列出的字符（如逗号、句号）。"
+      },
+      "strip_segment_whitespace": {
+        "description": "清理首尾空格",
+        "type": "bool",
+        "default": true,
+        "hint": "去掉每段开头和末尾的空格与换行；清理后为空的段不会发送。"
       }
     }
   },
@@ -239,7 +275,7 @@
         },
         "type": "float",
         "default": 0.8,
-        "hint": "「固定间隔」下每条的基础秒数。建议 0.6–1.2 秒，0 表示不等待。"
+        "hint": "「固定间隔」下每条的基础秒数。建议 0.6-1.2 秒，0 表示不等待。"
       },
       "seconds_per_character": {
         "description": "每字符时长（秒）",
@@ -290,7 +326,7 @@
         "description": "随机浮动（秒）",
         "type": "float",
         "default": 0,
-        "hint": "对所有间隔方式都生效。例如基础 0.8、浮动 0.2，实际会在 0.6–1.0 秒之间变化。0 表示关闭。"
+        "hint": "对所有间隔方式都生效。例如基础 0.8、浮动 0.2，实际会在 0.6-1.0 秒之间变化。0 表示关闭。"
       }
     }
   }

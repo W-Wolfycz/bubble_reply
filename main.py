@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -14,14 +15,21 @@ from astrbot.api.star import Context, Star, StarTools
 
 from .config import (
     BubbleReplyConfig,
+    LongReplyAction,
     QuoteMode,
     RenderEngine,
+    SplitMode,
     SplitScope,
     load_runtime_config,
 )
 from .domain.models import ComponentToken, PlannedSegment
-from .domain.planner import apply_segment_limit, plan_delivery
-from .domain.text_rules import prepare_text_for_planning
+from .domain.planner import is_native_segmentation_acceptable, plan_delivery
+from .domain.text_rules import (
+    apply_regex_removals,
+    clean_segment_text,
+    escape_literal_newlines,
+    prepare_text_for_planning,
+)
 from .integrations.astrbot_gateway import AstrBotGateway, ResultSnapshot
 from .services.delivery_orchestrator import (
     ConfiguredDelayPolicy,
@@ -81,6 +89,8 @@ class BubbleReplyPlugin(Star):
         self._raw_config = config if config is not None else {}
         self._tracker = SmartReplyTracker()
         self._runtime: BubbleReplyConfig
+        self._pre_split_patterns: tuple[re.Pattern[str], ...] = ()
+        self._post_split_patterns: tuple[re.Pattern[str], ...] = ()
         self._segmenter: LlmSegmenter
         self._orchestrator: DeliveryOrchestrator
         self._local_renderer: LocalImageRenderer | None = None
@@ -97,6 +107,14 @@ class BubbleReplyPlugin(Star):
         global _SMART_QUOTE_FRIEND_BLACKLIST
         global _SMART_QUOTE_GROUP_BLACKLIST, _SMART_QUOTE_OBSERVER_ENABLED
         self._runtime = load_runtime_config(self._raw_config, self._config_warning)
+        self._pre_split_patterns = tuple(
+            re.compile(pattern, re.MULTILINE)
+            for pattern in self._runtime.text_rules.pre_split_regex
+        )
+        self._post_split_patterns = tuple(
+            re.compile(pattern, re.MULTILINE)
+            for pattern in self._runtime.text_rules.post_split_regex
+        )
         _SMART_QUOTE_OBSERVER_ENABLED = self._runtime.quote.mode == QuoteMode.SMART
         _SMART_QUOTE_GROUP_BLACKLIST = self._runtime.blacklist.group_ids
         _SMART_QUOTE_FRIEND_BLACKLIST = self._runtime.blacklist.friend_ids
@@ -115,7 +133,7 @@ class BubbleReplyPlugin(Star):
                 plugin_name=plugin_name,
                 plugin_version=plugin_version,
             )
-            if self._runtime.render_fallback_to_image
+            if self._runtime.long_reply_action is LongReplyAction.IMAGE
             and self._runtime.render_engine is RenderEngine.LOCAL
             else None
         )
@@ -156,7 +174,7 @@ class BubbleReplyPlugin(Star):
             return "scope"
         if self._is_blacklisted(gateway):
             return "blacklist"
-        limit = self._runtime.max_length_to_disable
+        limit = self._runtime.long_reply_threshold
         if limit > 0 and snapshot.plain_text_length > limit:
             return "length_limit"
         return None
@@ -319,14 +337,15 @@ class BubbleReplyPlugin(Star):
             )
         return path
 
-    async def _render_fallback_to_image(
+    async def _render_long_reply_as_image(
         self,
         gateway: AstrBotGateway,
         plain_parts: list[str],
         reply_component: Any | None,
         log_prefix: str,
     ) -> bool:
-        """最终回退时把纯文本渲染成图,结果链替换为 [Reply?, Image]。
+        """
+        最终回退时把纯文本渲染成图,结果链替换为 [Reply?, Image]。
 
         渲染抛错、超时或产出不是可解码图片时返回 False,调用方保持原样发送。
         """
@@ -345,6 +364,72 @@ class BubbleReplyPlugin(Star):
         # 渲染产物含聊天正文：登记后由核心在事件结束时回收，不长期留在磁盘上。
         gateway.track_temporary_local_file(str(path))
         return True
+
+    def _split_points(self) -> tuple[str, ...]:
+        """分段符属于规则分段；LLM 分段下这一项在界面隐藏，也必须停止生效。"""
+        if self._runtime.split_mode is SplitMode.RULE:
+            return self._runtime.text_rules.extra_split_points
+        return ()
+
+    def _prepared_text(self, raw: str) -> str:
+        """把一段原文变成「分段前的可规划文本」：清洗 → 转义 → 还原占位符 → 分段后清理。"""
+        cleaned = apply_regex_removals(raw, self._pre_split_patterns)
+        prepared = prepare_text_for_planning(
+            escape_literal_newlines(cleaned),
+            extra_split_points=self._split_points(),
+            interpret_literals=self._runtime.text_rules.interpret_literal_newlines,
+            emoticon_protection=self._runtime.text_rules.emoticon_protection,
+        )
+        return clean_segment_text(prepared, self._post_split_patterns)
+
+    async def _segment_chain(
+        self,
+        chain: Iterable[Any],
+        gateway: AstrBotGateway,
+        trace_id: str,
+        log_prefix: str,
+    ) -> list[ComponentToken]:
+        """
+        对每个纯文本调用分段模型，返回可用于规划的分段结果。
+
+        送入模型的是「分段前清理过」的文本；模型输出再走一遍分段后清理，
+        与规则分段路径共用同一套前后处理，两条路的产物形态一致。
+        """
+        tokens: list[ComponentToken] = []
+        for component in chain:
+            token = gateway.to_token(component)
+            if token.kind != "Plain":
+                tokens.append(token)
+                continue
+            original = str(token.payload)
+            cleaned = apply_regex_removals(original, self._pre_split_patterns)
+            candidate = await self._segmenter.segment(
+                cleaned,
+                SegmentContext(
+                    gateway=gateway,
+                    trace_id=trace_id,
+                    log_prefix=log_prefix,
+                ),
+            )
+            chosen = candidate.layout_text or candidate.cleaned
+            prepared = clean_segment_text(
+                prepare_text_for_planning(
+                    chosen,
+                    extra_split_points=self._split_points(),
+                    # 统一按配置还原占位符:主 LLM 原文的字面量命运不因分段成败改变;
+                    # 分段 LLM 新增的字面量在 prepare 内无条件折叠为换行。
+                    interpret_literals=(
+                        self._runtime.text_rules.interpret_literal_newlines
+                    ),
+                    emoticon_protection=(
+                        self._runtime.text_rules.emoticon_protection
+                    ),
+                ),
+                self._post_split_patterns,
+            )
+            self._content_log(original, prepared)
+            tokens.append(ComponentToken("Plain", prepared))
+        return tokens
 
     @filter.on_decorating_result(priority=DECORATE_PRIORITY)
     async def on_decorating_result(self, event: AstrMessageEvent) -> None:
@@ -381,7 +466,10 @@ class BubbleReplyPlugin(Star):
             stripped_snapshot = gateway.read_result()
             if stripped_snapshot is not None:
                 snapshot = stripped_snapshot
-            if skip_reason == "length_limit" and self._runtime.render_fallback_to_image:
+            if (
+                skip_reason == "length_limit"
+                and self._runtime.long_reply_action is LongReplyAction.IMAGE
+            ):
                 plain_parts = [
                     str(component.text)
                     for component in snapshot.chain
@@ -399,7 +487,7 @@ class BubbleReplyPlugin(Star):
                     ),
                     None,
                 )
-                if not media_present and await self._render_fallback_to_image(
+                if not media_present and await self._render_long_reply_as_image(
                     gateway,
                     plain_parts,
                     reply_component,
@@ -411,47 +499,17 @@ class BubbleReplyPlugin(Star):
             return
 
         trace_id = secrets.token_hex(4)
-        tokens: list[ComponentToken] = []
-        baseline_tokens: list[ComponentToken] = []
         try:
+            # 分段前：逐组件取出可入分段的纯文本，只做正则清洗。
+            baseline_tokens: list[ComponentToken] = []
             for component in snapshot.chain:
                 token = gateway.to_token(component)
                 if token.kind != "Plain":
                     baseline_tokens.append(token)
-                    tokens.append(token)
                     continue
-
-                original = str(token.payload)
-                candidate = await self._segmenter.segment(
-                    original,
-                    SegmentContext(
-                        gateway=gateway,
-                        trace_id=trace_id,
-                        log_prefix=log_prefix,
-                    ),
+                baseline_tokens.append(
+                    ComponentToken("Plain", self._prepared_text(str(token.payload)))
                 )
-                baseline_prepared = prepare_text_for_planning(
-                    candidate.cleaned,
-                    extra_split_points=self._runtime.text_rules.extra_split_points,
-                    interpret_literals=(
-                        self._runtime.text_rules.interpret_literal_newlines
-                    ),
-                    emoticon_protection=self._runtime.text_rules.emoticon_protection,
-                )
-                chosen = candidate.layout_text or candidate.cleaned
-                prepared = prepare_text_for_planning(
-                    chosen,
-                    extra_split_points=self._runtime.text_rules.extra_split_points,
-                    # 统一按配置还原占位符:主 LLM 原文的字面量命运不因分段成败改变;
-                    # 分段 LLM 新增的字面量在 prepare 内无条件折叠为换行。
-                    interpret_literals=(
-                        self._runtime.text_rules.interpret_literal_newlines
-                    ),
-                    emoticon_protection=self._runtime.text_rules.emoticon_protection,
-                )
-                self._content_log(original, prepared)
-                baseline_tokens.append(ComponentToken("Plain", baseline_prepared))
-                tokens.append(ComponentToken("Plain", prepared))
 
             should_reply = self._should_add_quote(
                 gateway,
@@ -459,74 +517,58 @@ class BubbleReplyPlugin(Star):
                 sequence_baseline,
             )
             reply_token = gateway.make_reply_token() if should_reply else None
-            baseline_plan = plan_delivery(
-                baseline_tokens,
-                media=self._runtime.media,
-                strip_segment_tail_chars=self._runtime.text_rules.strip_segment_tail_chars,
-                strip_segment_whitespace=(
+            planning = {
+                "media": self._runtime.media,
+                "strip_segment_tail_chars": (
+                    self._runtime.text_rules.strip_segment_tail_chars
+                ),
+                "strip_segment_whitespace": (
                     self._runtime.text_rules.strip_segment_whitespace
                 ),
-                should_add_reply=should_reply,
-                reply_token=reply_token,
-            )
-            plan = plan_delivery(
-                tokens,
-                media=self._runtime.media,
-                strip_segment_tail_chars=self._runtime.text_rules.strip_segment_tail_chars,
-                strip_segment_whitespace=(
-                    self._runtime.text_rules.strip_segment_whitespace
-                ),
-                should_add_reply=should_reply,
-                reply_token=reply_token,
-            )
-            candidate_segments = len(plan.all_segments)
-            baseline_segments = len(baseline_plan.all_segments)
-            limit = self._runtime.max_segments_to_disable
-            plan = apply_segment_limit(plan, baseline_plan, limit)
+                "should_add_reply": should_reply,
+                "reply_token": reply_token,
+            }
+            baseline_plan = plan_delivery(baseline_tokens, **planning)
+
+            plan = baseline_plan
+            called_llm = False
+            native_ok = True
+            if self._runtime.split_mode is SplitMode.LLM:
+                native_ok = is_native_segmentation_acceptable(
+                    baseline_plan,
+                    expected_range=self._runtime.llm.segment_range,
+                    maximum_segment_length=self._runtime.llm.segment_max_length,
+                )
+                # 勾选「主模型分得达标就不再分段」时才允许跳过；未勾选每次都调。
+                if not (
+                    self._runtime.llm.skip_when_native_ok and native_ok
+                ):
+                    plan = plan_delivery(
+                        await self._segment_chain(
+                            snapshot.chain,
+                            gateway,
+                            trace_id,
+                            log_prefix,
+                        ),
+                        **planning,
+                    )
+                    called_llm = True
+
             logger.info(
-                "%s plan mode=%s segments=%s candidate_segments=%s baseline_segments=%s limit=%s text_len=%s reason=%s trace=%s",
+                "%s plan mode=%s split_mode=%s segments=%s native_segments=%s "
+                "native_ok=%s called_llm=%s text_len=%s reason=%s trace=%s",
                 log_prefix,
                 plan.mode,
+                self._runtime.split_mode.value,
                 len(plan.all_segments),
-                candidate_segments,
-                baseline_segments,
-                limit,
+                len(baseline_plan.all_segments),
+                "n/a" if self._runtime.split_mode is SplitMode.RULE
+                else str(native_ok).lower(),
+                str(called_llm).lower(),
                 sum(segment.plain_text_length for segment in plan.all_segments),
                 plan.reason,
                 trace_id,
             )
-            if (
-                plan.mode == "respond_only"
-                and plan.reason == "segment_limit"
-                and self._runtime.render_fallback_to_image
-            ):
-                plain_parts = [
-                    str(token.payload)
-                    for segment in plan.respond_segments
-                    for token in segment.components
-                    if token.kind == "Plain"
-                ]
-                media_present = any(
-                    token.kind not in {"Plain", "Reply"}
-                    for segment in plan.respond_segments
-                    for token in segment.components
-                )
-                reply_component = next(
-                    (
-                        token.payload
-                        for segment in plan.respond_segments
-                        for token in segment.components
-                        if token.kind == "Reply"
-                    ),
-                    None,
-                )
-                if not media_present and await self._render_fallback_to_image(
-                    gateway,
-                    plain_parts,
-                    reply_component,
-                    log_prefix,
-                ):
-                    return
             await self._orchestrator.execute(
                 plan,
                 gateway,

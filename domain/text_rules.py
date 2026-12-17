@@ -112,11 +112,12 @@ def is_table_separator(line: str) -> bool:
 
 
 def split_text_preserving_blocks(text: str) -> list[str]:
-    """按真实换行拆成可分段单元，但代码块 / Markdown 表格 / ``<think>`` 块内部不拆。
+    """
+    按真实换行拆成可分段单元，但代码块 / Markdown 表格 / ``<think>`` 块内部不拆。
 
-    灵动分段以换行作为语义断点；代码块、表格和推理块内部的换行只是排版，断开会把
-    一整段代码或一整张表格拆成多条消息。这里把这类受保护块合并成单个单元，块内的
-    换行原样保留。
+    灵动分段以换行作为语义断点；代码块、表格和推理块内部的换行只是排版，
+    断开会把一整段代码或一整张表格拆成多条消息。这里把这类受保护块合并成单个单元，
+    块内的换行原样保留。
     """
     units: list[str] = []
     protected: list[str] = []
@@ -176,6 +177,24 @@ def split_text_preserving_blocks(text: str) -> list[str]:
 
     flush()
     return units
+
+
+def clean_segment_text(
+    text: str,
+    patterns: Iterable[re.Pattern[str]] = (),
+) -> str:
+    """
+    对分段结果的每一段套用清理正则，再拼回以换行分隔的文本。
+
+    分段点的唯一定义是「真实换行」，而连续换行会产生空段；这里显式丢掉空段，
+    所以 ``a\\n\\nb`` 与 ``a\\nb`` 得到相同的段数。段数直接参与达标判定，
+    靠下游顺手丢弃会让判定与实际分段悄悄不一致。
+    """
+    units = [unit for unit in split_text_preserving_blocks(text) if unit.strip()]
+    if patterns:
+        units = [apply_regex_removals(unit, patterns) for unit in units]
+        units = [unit for unit in units if unit.strip()]
+    return "\n".join(units)
 
 
 def strip_tail_chars(text: str, chars: str) -> str:

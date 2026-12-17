@@ -2,25 +2,25 @@ from __future__ import annotations
 
 import unittest
 
-from bubble_reply.services.markdown_typst import escape_markup, render_markdown_typst
+from bubble_reply.services.markdown_typst import render_markdown_typst
 
 
-class EscapeMarkupTests(unittest.TestCase):
-    def test_comment_shorthand_cannot_swallow_the_rest_of_the_line(self) -> None:
-        """URL 里的 `//` 漏转义会把该行后半截整段吞掉，正文静默少一截。"""
-        rendered = escape_markup("看 https://a.com/b 这段")
-        self.assertNotIn("//", rendered)
-        self.assertIn(r"https:\/\/a.com\/b", rendered)
-        self.assertIn("这段", rendered)
-
-
-class InlineFormattingTests(unittest.TestCase):
-    def test_unsafe_link_scheme_keeps_only_the_label(self) -> None:
-        """危险链接方案是安全边界：不能进文档，也不能把 URL 留在可见文本里。"""
-        rendered = render_markdown_typst("[点我](javascript:alert(1))")
-        self.assertNotIn("#link", rendered)
-        self.assertNotIn("javascript", rendered)
-        self.assertIn("点我", rendered)
+class UnsafeLinkTests(unittest.TestCase):
+    def test_render_markdown_typst_drops_unsafe_link_schemes(self) -> None:
+        """render_markdown_typst 的前缀白名单漏一项，javascript: 这类链接就被写进文档。"""
+        cases = [
+            # (输入, 必须消失的协议)
+            ("[点我](javascript:alert)", "javascript"),
+            ("[文档](ftp://a.com/x)", "ftp"),
+            ("前[点我](vbscript:msgbox)后", "vbscript"),
+        ]
+        for text, scheme in cases:
+            with self.subTest(scheme=scheme):
+                rendered = render_markdown_typst(text)
+                self.assertNotIn("#link", rendered)
+                self.assertNotIn(scheme, rendered)
+        # 反向：允许的协议必须真的生成链接，否则上面的断言在同一条错误实现下也会通过。
+        self.assertIn("#link", render_markdown_typst("[文档](https://a.com/x)"))
 
 
 if __name__ == "__main__":

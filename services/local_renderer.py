@@ -1,14 +1,15 @@
-"""本地 Typst 出图：不依赖 AstrBot 的 t2i 端点、不依赖浏览器、也不依赖任何 CDN。
+"""
+本地 Typst 出图：不依赖 AstrBot 的 t2i 端点、不依赖浏览器、也不依赖任何 CDN。
 
-选 Typst 而不是 HTML + 无头浏览器，图的是没有整套运维负担：不需要约 150MB 的
-Chromium 下载、不需要后台预热与「浏览器就绪前先退回内置渲染」的窗口、也没有浏览器
-崩溃恢复。`typst` 只是一个普通 PyPI wheel（自带编译器），编译在进程内完成。
+选 Typst 而不是 HTML + 无头浏览器，图的是没有整套运维负担：不需要约 150MB 的 Chromium 下载、
+不需要后台预热与「浏览器就绪前先退回内置渲染」的窗口、也没有浏览器崩溃恢复。
+`typst` 只是一个普通 PyPI wheel（自带编译器），编译在进程内完成。
 
-可读性的关键不是画得多好看，而是**每行字数**：聊天平台按宽度适配图片，所以每行字数
-越少，字在手机上就越大。页面宽度因此由「每行字数 × 字号」算出，而不是写死像素宽度。
+可读性的关键不是画得多好看，而是**每行字数**：聊天平台按宽度适配图片，所以每行字数越少，
+字在手机上就越大。页面宽度因此由「每行字数 × 字号」算出，而不是写死像素宽度。
 
-失败一律抛 `LocalRenderError`，由调用方回退到 AstrBot 内置渲染——这条路径没有浏览器
-可预热，所以也没有「就绪」概念。
+失败一律抛 `LocalRenderError`，由调用方回退到 AstrBot 内置渲染——这条路径没有浏览器可预热，
+所以也没有「就绪」概念。
 """
 
 from __future__ import annotations
@@ -83,10 +84,12 @@ class LocalRenderError(RuntimeError):
 
 
 def font_stack(font: RenderFont) -> tuple[str, ...]:
-    """西文族在前、中文族在后。
+    """
+    西文族在前、中文族在后。
 
-    最后一族是兜底的中文衬线体：系统装了中文字体时用不到它，系统一个都没有时才由
-    `ensure_fallback_font` 下载到 plugin_data 缓存后用上（见 services/cjk_fonts.py）。
+    最后一族是兜底的中文衬线体：系统装了中文字体时用不到它，
+    系统一个都没有时才由 `ensure_fallback_font` 下载到 plugin_data 缓存后用上（见
+    services/cjk_fonts.py）。
     """
     return _LATIN_FONTS + _CJK_FONTS.get(font, _CJK_FONTS[RenderFont.KAI])
 
@@ -114,10 +117,11 @@ def build_document(
     plugin_name: str = "",
     plugin_version: str = "",
 ) -> str:
-    """填充模板。
+    """
+    填充模板。
 
-    正文必须最后注入：正文里出现 `{{ page_width_pt }}` 一类字样时，先注入正文会被
-    后续替换动作改写（模板占位符替换是纯字符串替换，不是渲染引擎）。
+    正文必须最后注入：正文里出现 `{{ page_width_pt }}` 一类字样时，
+    先注入正文会被后续替换动作改写（模板占位符替换是纯字符串替换，不是渲染引擎）。
     """
     document = template.replace("{{ page_width_pt }}", f"{page_width_pt_value:g}pt")
     document = document.replace("{{ margin_pt }}", f"{margin_pt:g}pt")
@@ -185,7 +189,8 @@ class LocalImageRenderer:
         return self._compiler
 
     async def _prepare_fonts(self) -> bool:
-        """确认这次渲染有中文字体可用；没有就在后台下载兜底字体。
+        """
+        确认这次渲染有中文字体可用；没有就在后台下载兜底字体。
 
         返回 False 表示现在还不能出图（调用方回退内置渲染），绝不用豆腐块糊过去。
         """

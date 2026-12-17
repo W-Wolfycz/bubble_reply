@@ -49,11 +49,12 @@ class SmartReplyTracker:
         )
 
     def note_noise(self, session_key: str) -> None:
-        """记录一次非对话消息（系统事件 / 戳一戳等），不推进打断序号。
+        """
+        记录一次非对话消息（系统事件 / 戳一戳等），不推进打断序号。
 
-        这类消息本身不会造成回复指向歧义，因此默认不视为打断；仅当同会话
-        自某条真实消息之后累积超过 ``noise_threshold`` 条时，才在
-        ``was_interrupted`` 中视作打断（会话已被大量系统活动冲散）。
+        这类消息本身不会造成回复指向歧义，因此默认不视为打断；
+        仅当同会话自某条真实消息之后累积超过 ``noise_threshold`` 条时，
+        才在 ``was_interrupted`` 中视作打断（会话已被大量系统活动冲散）。
         """
         state = self._sessions.get(session_key)
         if state is None:
@@ -67,11 +68,11 @@ class SmartReplyTracker:
         mark: RequestMark | None,
         sequence_baseline: int | None = None,
     ) -> bool:
-        """判断该请求之后是否出现打断。
+        """
+        判断该请求之后是否出现打断。
 
-        ``sequence_baseline`` 传入「本请求自身回复之前」的序号（由
-        ``note_outgoing`` 返回），用于把本轮自己的回复排除在打断判定之外；
-        留空则使用当前序号。
+        ``sequence_baseline`` 传入「本请求自身回复之前」的序号（由 ``note_outgoing`` 返回），
+        用于把本轮自己的回复排除在打断判定之外；留空则使用当前序号。
         """
         if mark is None:
             return False
@@ -87,10 +88,11 @@ class SmartReplyTracker:
         return state.noise_count - mark.noise_count > self._noise_threshold
 
     def note_outgoing(self, session_key: str) -> int | None:
-        """记录一次本会话内的插件自身回复（bot 消息），推进打断判定序号。
+        """
+        记录一次本会话内的插件自身回复（bot 消息），推进打断判定序号。
 
-        插件直接发送的回复不会经过入站观察器（除非平台回送），这里显式推进
-        序号，使后续同会话请求能识别“中间插入了 bot 自己的回复”而带上引用。
+        插件直接发送的回复不会经过入站观察器（除非平台回送），这里显式推进序号，
+        使后续同会话请求能识别「中间插入了 bot 自己的回复」而带上引用。
 
         返回推进前的序号（无会话时为 None），供同一请求的引用决策排除自身。
         """

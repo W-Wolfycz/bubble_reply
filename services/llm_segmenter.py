@@ -1,17 +1,12 @@
 from __future__ import annotations
 
-import re
 import secrets
 from dataclasses import dataclass
 from typing import Protocol
 
 from ..config import LlmSegmenterConfig
 from ..domain.models import TextCandidate
-from ..domain.text_rules import (
-    NEWLINE_PLACEHOLDERS,
-    apply_regex_removals,
-    escape_literal_newlines,
-)
+from ..domain.text_rules import NEWLINE_PLACEHOLDERS, escape_literal_newlines
 from ..domain.validator import validate_layout_only_change, validate_relaxed_candidate
 
 
@@ -32,16 +27,16 @@ class LlmSegmenter:
     def __init__(self, config: LlmSegmenterConfig, logger) -> None:
         self._config = config
         self._logger = logger
-        self._before = tuple(
-            re.compile(pattern, re.MULTILINE) for pattern in config.remove_before_split_regex
-        )
-        self._after = tuple(
-            re.compile(pattern, re.MULTILINE) for pattern in config.sanitize_llm_output_regex
-        )
 
     def _prompt(self, baseline: str) -> str:
         nonce = secrets.token_hex(8)
+        # 区间与单段上限既用于判定主模型分段，也作为约束告诉分段模型：拼成一句话注入，
+        # 两处不可能脱钩。
         runtime_rule = self._config.runtime_rule.replace("{text}", baseline)
+        runtime_rule = runtime_rule.replace(
+            "{segment_requirement}",
+            self._config.segment_requirement,
+        )
         placeholder_list = "、".join(NEWLINE_PLACEHOLDERS)
         newline_constraint = (
             "只能新增、删除或移动真实换行；不要输出字面量 \\n、\\r、\\r\\n 或 \\n\\r 作为分段标记。"
@@ -61,16 +56,11 @@ class LlmSegmenter:
         )
 
     async def segment(self, text: str, context: SegmentContext) -> TextCandidate:
-        if not self._config.enabled:
-            # 关闭智能分段时不做任何预处理：两条清理规则与提示词属于同一组配置，
-            # 配置页在该组关闭时会隐藏它们，隐藏的开关不能再偷偷改动正文。
-            escaped = escape_literal_newlines(text)
-            return TextCandidate(text, escaped, None, False, None, escaped)
-        baseline = apply_regex_removals(text, self._before)
+        """对已做过分段前清理的原文调用分段模型。调用方负责前后两道清理。"""
         # 主 LLM 原文的字面量换行转义为占位符,分段 LLM 必须原样保留;
         # 还原由 prepare_text_for_planning 统一完成。
-        escaped = escape_literal_newlines(baseline)
-        if not baseline.strip():
+        escaped = escape_literal_newlines(text)
+        if not text.strip():
             return TextCandidate(
                 original=text,
                 cleaned=escaped,
@@ -101,7 +91,7 @@ class LlmSegmenter:
                 escaped,
             )
 
-        sanitized = apply_regex_removals(output or "", self._after)
+        sanitized = output or ""
         validation_mode = (
             "relaxed" if self._config.allow_text_changes else "strict"
         )

@@ -82,7 +82,8 @@ def _marker_counts(text: str) -> tuple[int, ...]:
 
 
 def _protected_markers_preserved(baseline: str, candidate: str) -> bool:
-    """受保护标记必须逐字保留:开/闭标签与占位符分别计数,任一侧增减都拦截。
+    """
+    受保护标记必须逐字保留:开/闭标签与占位符分别计数,任一侧增减都拦截。
 
     注意:整体删除一组标签 = 开、闭各自减一,两个计数都变化,同样会被拦截。
     """

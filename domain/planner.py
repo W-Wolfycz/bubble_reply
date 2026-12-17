@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from ..config import ComponentPolicy, MediaPolicyConfig
+from ..config import ComponentPolicy, MediaPolicyConfig, SegmentRange
 from .models import ComponentToken, DeliveryPlan, PlannedSegment
 from .text_rules import split_text_preserving_blocks, strip_tail_chars
 
@@ -192,26 +192,31 @@ def plan_delivery(
     )
 
 
-def apply_segment_limit(
-    candidate_plan: DeliveryPlan,
-    baseline_plan: DeliveryPlan,
-    maximum_segments: int,
-) -> DeliveryPlan:
-    """限制最终气泡数:智能候选超限时先回退普通分段,再整条发送。"""
-    if maximum_segments <= 0:
-        return candidate_plan
-    if len(candidate_plan.all_segments) <= maximum_segments:
-        return candidate_plan
-    if len(baseline_plan.all_segments) <= maximum_segments:
-        return DeliveryPlan(
-            active_segments=baseline_plan.active_segments,
-            respond_segments=baseline_plan.respond_segments,
-            mode=baseline_plan.mode,
-            reason="segment_limit_fallback",
-        )
-    return DeliveryPlan(
-        active_segments=[],
-        respond_segments=baseline_plan.all_segments,
-        mode="respond_only",
-        reason="segment_limit",
-    )
+def is_native_segmentation_acceptable(
+    plan: DeliveryPlan,
+    *,
+    expected_range: SegmentRange,
+    maximum_segment_length: int,
+) -> bool:
+    """
+    主 LLM 自带的分段是否已经满足期望，满足时插件不必再调用分段模型。
+
+    两条判断独立生效：段数必须落在闭区间内，且没有任何一段超过字数上限。区间两侧都为空、
+    且段长上限为 0 时视为「不判断」，直接放行。
+    """
+    segments = plan.all_segments
+    if not segments:
+        return True
+    if (
+        expected_range.minimum is None
+        and expected_range.maximum is None
+        and maximum_segment_length <= 0
+    ):
+        return True
+    if not expected_range.contains(len(segments)):
+        return False
+    if maximum_segment_length > 0 and any(
+        segment.plain_text_length > maximum_segment_length for segment in segments
+    ):
+        return False
+    return True
